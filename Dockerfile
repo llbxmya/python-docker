@@ -9,10 +9,10 @@ RUN pip3 install --no-cache-dir --upgrade pip setuptools wheel \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip3 install --no-cache-dir -r requirements.txt
-COPY app.py .
+COPY app.py start.sh .
 
 # DeployVera 通过 PORT 环境变量指定端口；本地默认 8000
 ENV PORT=8000 PYTHONUNBUFFERED=1
 EXPOSE 8000
 
-CMD ["python3", "app.py"]
+CMD ["sh", "start.sh"]
