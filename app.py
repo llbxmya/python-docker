@@ -102,6 +102,50 @@ def run_cmd(cmd, timeout=120):
     return p.returncode, (p.stdout + p.stderr)[-4000:]
 
 
+ADMIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Python Docker 管理</title>
+<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.6}
+input,button{font-size:16px;padding:8px;margin:4px 0}button{cursor:pointer}
+pre{background:#111;color:#0f0;padding:12px;overflow:auto;max-height:300px;white-space:pre-wrap}
+.card{border:1px solid #ccc;border-radius:8px;padding:16px;margin:16px 0}</style></head><body>
+<h1>Python Docker 管理面板</h1>
+<div id="login" class="card"><h2>登录</h2>
+<input type="password" id="token" placeholder="输入管理令牌 ADMIN_TOKEN" style="width:80%">
+<button onclick="login()">登录</button><p id="loginmsg"></p></div>
+<div id="panel" style="display:none">
+<div class="card"><h2>状态</h2><button onclick="status()">刷新状态</button><pre id="out"></pre></div>
+<div class="card"><h2>安装 Python 包 (pip3)</h2>
+<input id="pkgs" placeholder="如 flask pandas==2.2.0" style="width:70%">
+<button onclick="install()">安装</button></div>
+<div class="card"><h2>上传文件</h2>
+<input type="file" id="file"><button onclick="upload()">上传</button>
+<button onclick="files()">文件列表</button></div>
+<div class="card"><h2>后台运行</h2>
+<input id="runfile" value="main_task.py" style="width:50%">
+<button onclick="runTask()">运行</button><button onclick="stopTask()">停止</button>
+<button onclick="logs()">看日志</button></div>
+</div>
+<script>
+const out=t=>document.getElementById('out').textContent=typeof t==='string'?t:JSON.stringify(t,null,2);
+async function api(path,opt){const r=await fetch(path,opt);const d=await r.json().catch(()=>({}));out(d);return d}
+async function login(){const t=document.getElementById('token').value;
+ const r=await fetch('/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t})});
+ if(r.ok){document.getElementById('login').style.display='none';document.getElementById('panel').style.display='block';status()}
+ else document.getElementById('loginmsg').textContent='令牌错误'}
+// 已登录 cookie 时直接进面板
+fetch('/api/files').then(r=>{if(r.ok){document.getElementById('login').style.display='none';document.getElementById('panel').style.display='block';status()}});
+const status=()=>api('/api/status');
+const files=()=>api('/api/files');
+const install=()=>{out('安装中，请稍等...');api('/api/pip/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({packages:document.getElementById('pkgs').value.trim().split(/\s+/)})})};
+async function upload(){const f=document.getElementById('file').files[0];if(!f)return out('先选文件');
+ const buf=await f.arrayBuffer();api('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:buf})}
+const runTask=()=>api('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({file:document.getElementById('runfile').value})});
+const stopTask=()=>api('/api/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({file:document.getElementById('runfile').value})});
+const logs=()=>api('/api/logs?file='+encodeURIComponent(document.getElementById('runfile').value));
+</script></body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -115,7 +159,13 @@ class Handler(BaseHTTPRequestHandler):
         if not ADMIN_TOKEN:
             self._json({"error": "ADMIN_TOKEN 未设置，管理接口已禁用"}, 403)
             return False
-        if self.headers.get("X-Admin-Token") != ADMIN_TOKEN:
+        cookie = self.headers.get("Cookie") or ""
+        cookie_token = ""
+        for part in cookie.split(";"):
+            part = part.strip()
+            if part.startswith("admin_token="):
+                cookie_token = part[len("admin_token="):]
+        if self.headers.get("X-Admin-Token") != ADMIN_TOKEN and cookie_token != ADMIN_TOKEN:
             self._json({"error": "令牌错误"}, 401)
             return False
         return True
@@ -126,14 +176,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         path, q = u.path, parse_qs(u.query)
-        if path in ("/", "/health"):
+        if path == "/admin":
+            body = ADMIN_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/", "/health"):
             up = int(time.time() - START)
             running = [n for n, t in tasks.items()
                        if t.get("proc") and t["proc"].poll() is None]
             body = (f"<h1>Python Docker 运行中</h1>"
                     f"<p>Python {platform.python_version()} · 已运行 {up} 秒 · pip3 可用</p>"
                     f"<p>后台任务：{running or '无'}</p>"
-                    f"<p><a href='/api/status'>/api/status</a> · "
+                    f"<p><a href='/admin'>管理面板（需令牌登录）</a></p><p><a href='/api/status'>/api/status</a> · "
                     f"<a href='/api/pip/list'>/api/pip/list</a> · "
                     f"<a href='/api/files'>/api/files</a></p>").encode()
             self.send_response(200)
@@ -149,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
                                       "restarts_1h": len(t["restarts"])}
                                   for n, t in tasks.items()}})
         elif path == "/api/pip/list":
+            if not self._auth():
+                return
             code, out = run_cmd([sys.executable, "-m", "pip", "list", "--format=json"], 60)
             try:
                 pkgs = json.loads(out) if code == 0 else []
@@ -156,10 +215,14 @@ class Handler(BaseHTTPRequestHandler):
                 pkgs = []
             self._json({"packages": pkgs})
         elif path == "/api/files":
+            if not self._auth():
+                return
             files = [{"name": f, "size": os.path.getsize(os.path.join(UPLOADS, f))}
                      for f in sorted(os.listdir(UPLOADS))]
             self._json({"files": files})
         elif path == "/api/logs":
+            if not self._auth():
+                return
             name = safe_name((q.get("file") or [""])[0])
             log_path = os.path.join(UPLOADS, (name or "") + ".log")
             if not name or not os.path.exists(log_path):
@@ -172,6 +235,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         path, q = u.path, parse_qs(u.query)
+        if path == "/admin/login":
+            try:
+                token = json.loads(self._body() or b"{}").get("token", "")
+            except Exception:
+                token = ""
+            if ADMIN_TOKEN and token == ADMIN_TOKEN:
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", f"admin_token={ADMIN_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._json({"error": "令牌错误"}, 401)
+            return
         if not self._auth():
             return
         if path == "/api/pip/install":
